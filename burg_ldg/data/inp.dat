@@ -1,0 +1,7 @@
+1               ! ista
+10000           ! iend
+1.0e-4          ! dt
+0.01 
+2               ! Initial p-order
+2               ! Max p-order
+10

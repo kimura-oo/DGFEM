@@ -1,0 +1,9 @@
+0.0             ! x_L
+1.0             ! x_R
+1               ! ista
+100000            ! iend
+5.0e-5          ! dt
+3               ! Initial p-order
+3               ! Max p-order
+500             ! Reynolds_number
+10              ! d_parameter
