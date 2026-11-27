@@ -40,8 +40,9 @@ def convergence(binary, out):
 
 with tempfile.TemporaryDirectory(prefix="dg-cases-") as tmp:
     out = Path(tmp)
-    subprocess.run([ROOT / "build.sh", "test_ssprk3", out], check=True)
-    subprocess.run([out / "test_ssprk3"], check=True)
+    for test in ("test_ssprk3", "test_viscous_reference"):
+        subprocess.run([ROOT / "build.sh", test, out], check=True)
+        subprocess.run([out / test], check=True)
     for config in sorted((ROOT / "cases").glob("*.cfg")):
         name = config.stem
         run = run_case(config, out)
@@ -61,4 +62,11 @@ with tempfile.TemporaryDirectory(prefix="dg-cases-") as tmp:
             assert "steps=1\n" in (replay / "effective.cfg").read_text()
             assert replay != run and (replay / "vtk_disc/result_disc_00001.vtk").exists()
             assert (replay / "debug/neighbor_info.dat").stat().st_size
+        if name == "viscous1d":
+            # Both meshes use the same final time and the same physical reference.
+            coarse_error = float((run / "res/convergence_summary.dat").read_text().splitlines()[-1].split()[1])
+            fine = run_case(config, out, "elements=500")
+            summary = (fine / "res/convergence_summary.dat").read_text().splitlines()
+            fine_error = float(summary[-1].split()[1])
+            assert len(summary) == 2 and 0 < fine_error < coarse_error < 2e-4, (coarse_error, fine_error)
         print("Passed", name, flush=True)

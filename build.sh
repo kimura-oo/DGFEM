@@ -10,6 +10,7 @@ sources() {
         burgers1d) files=("$root/test_1d/1D_Burgers_DG/pgm/p-adap_dg-jump.f90") ;;
         viscous1d) files=("$root/test_1d/1D_viscous_burgers_DG/pgm/dg_solver_visc.f90") ;;
         test_ssprk3) files=("$root/tests/test_ssprk3.f90") ;;
+        test_viscous_reference) files=("$root/tests/test_viscous_reference.f90") ;;
         *) echo "Unknown target: $1. Available: $targets" >&2; exit 2 ;;
     esac
 }
@@ -37,7 +38,7 @@ for name in "${selected[@]}"; do
     sources "$name"
     mkdir "$name"
     compile=("$fc" "${flags[@]}" "${sdk[@]}" "${files[@]}" "${ldflags[@]}" -o solver)
-    printf '%q ' "${compile[@]}"
+    LC_ALL=C printf '%q ' "${compile[@]}"
     printf '\n'
     (cd "$name" && "${compile[@]}")
     mv "$name/solver" "$dest/$name"

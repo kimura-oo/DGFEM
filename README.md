@@ -20,7 +20,7 @@ The first example evolves a manufactured convection–diffusion solution for ten
 | `burg_ldg.cfg` | 2D viscous Burgers, LDG auxiliary gradient and numerical flux |
 | `convecdiff_ldg.cfg` | 2D convection–diffusion with a time-dependent exact solution, source term and spatial L2 error |
 | `burgers1d.cfg` | 1D inviscid Burgers with a short pre-shock example. Its characteristic reference solution is intended for the smooth regime. |
-| `viscous1d.cfg` | 1D viscous Burgers, error history, final norms and average degrees of freedom |
+| `viscous1d.cfg` | 1D viscous Burgers on an interval with zero boundary values and a sine half-wave. The error history and final norms use a Cole–Hopf reference. |
 
 ## Configure a run
 
@@ -36,7 +36,7 @@ Each case file contains one `key=value` per line. Each command-line assignment o
 | `x_left`, `x_right`, `elements` | Interval endpoints and number of 1D elements |
 | `reynolds` | Positive Reynolds number for the 1D viscous problem |
 
-Each invocation builds and runs one solver. The shell creates its workspace through `scripts/prepare_case.py`. This helper validates case keys and translates them into the original positional Fortran input format. The directory contains `effective.cfg`, copied inputs, the executable, `command.log` (invocation, compiler and Git state when available), `run.log` and `exit-code`. Replay a run with `./run_case.sh /path/to/run/effective.cfg`. For a mesh study, `./study_1d.sh` runs the viscous case at 100 and 500 elements in separate directories. Increase the final time or change the step size explicitly for a longer study.
+Each invocation builds and runs one solver. The shell creates its workspace through `scripts/prepare_case.py`. This helper validates case keys and translates them into the original positional Fortran input format. The directory contains `effective.cfg`, copied inputs, the executable, `command.log` (invocation, compiler and Git state when available), `run.log` and `exit-code`. Replay a run with `./run_case.sh /path/to/run/effective.cfg`. For a mesh study, `./study_1d.sh` runs the viscous case at 100 and 500 elements in separate directories. Both examples use Reynolds number 500, a time step of 0.000002 and 20 updates, so the final errors refer to the same physical time. The test checks that refinement reduces the final L2 error.
 
 ## Source layout
 
