@@ -1,3 +1,5 @@
+include '../../../common/dg_settings.f90'
+include '../../../common/ssprk54.f90'
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 !!!!!!!     1D DG Solver for Viscous Burger's Equation         !!!!!!!
 !!!!!!!     (LDG Method Implementation)                        !!!!!!!
@@ -39,10 +41,6 @@ module dimdata
 ! -- LDG Auxiliary Variables
       double precision, allocatable :: q_p(:,:), qe(:,:) ! Added
 ! -- RHS
-      double precision, allocatable :: rhs(:,:), rhs_0(:,:), rhs_1(:,:), rhs_2(:,:)
-      double precision, allocatable :: u_1(:,:), u_2(:,:)
-      double precision, allocatable :: rhs_curr(:,:), rhs_save(:,:) ! For SSP-RK5
-      double precision, allocatable :: u_s1(:,:), u_s2(:,:), u_s3(:,:), u_s4(:,:) ! For SSP-RK5
 ! -- other
       double precision, allocatable :: err_vals(:)
       double precision :: p_ave_threshold
@@ -58,185 +56,71 @@ end module dimdata
 !
 program DG_solver
       use dimdata
+      use ssprk54, only: rk54_workspace, step_rk54
+      use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
       implicit none
-      integer :: i, m
       double precision :: begin_time, end_time
       integer, allocatable :: mark_flag(:)
-      double precision :: l2_error_break, linf_error_break
+      type(rk54_workspace) :: rk
 
-      ! === setting of parameters ===
-      integer :: icase
-      integer, parameter :: num_cases = 2                 ! Test Case Num
-      integer :: nelm_list(2) = (/ 100, 500 /)
-      character(len=64) :: summary_fname
-      ! ====================================
+      call cpu_time(begin_time)
+      call datain
+      allocate(mark_flag(nelm), err_vals(nelm))
+      err_vals = 0d0
+      call set_int_points
+      call set_basis
+      call mak_Mass
+      call mak_stiff_matrix
+      allocate(stiff_term(max_dof,nelm), flux_term(max_dof,nelm))
+      allocate(viscous_integral(max_dof,nelm), viscous_flux(max_dof,nelm))
+      call set_initial_condition
+      call update_solution(u_p, ue, .true.)
+      istep = ista-1
+      ttime = 0d0
+      call output
 
-      summary_fname = '../res/convergence_summary.dat'
-      open(99, file=summary_fname, status='replace')
-      write(99, '(A10, 1X, A20, 1X, A20, 1X, A15, 1X, A15)') '# hsize', 'L2_Error', 'Lin_Error', 'CPU_Time(s)', 'Averaged_DOF'
-
-      do icase = 1, num_cases
-            nelm = nelm_list(icase)
-            call CPU_TIME(begin_time)
-            call datain
-            allocate ( mark_flag(nelm) )
-            allocate ( err_vals(nelm) )
-            err_vals = 0.0d0
-            write(fname_l2, '("../res/Error/L2_error_history_N", I0, ".dat")') nelm
-            open(50, file=trim(fname_l2), status='replace')
-            write(50, '(A, 1X, A, 1X, A)') '# Time', 'L2_Error_Norm', 'Linf_Error_Norm'
-
-            l2_error_break = 0.0d0
-            linf_error_break = 0.0d0
-
-            call set_int_points
-            call set_basis
-            call mak_Mass
-            call mak_stiff_matrix      
-            call set_initial_condition
-
-            ! Recalculate initial solution (u0 >> ue)
+      write(fname_l2, '("../res/Error/L2_error_history_N",i0,".dat")') nelm
+      open(50, file=fname_l2, status='replace')
+      write(50,'(a)') '# Time L2_Error_Norm Linf_Error_Norm'
+      dof_accumulated = 0d0
+      do istep = ista, iend
+            current_dof = dble(sum(dof))
+            dof_accumulated = dof_accumulated + current_dof
+            call step_rk54(u_p, dt, rk, viscous_rhs)
+            ttime = dt * dble(istep-ista+1)
+            if (.not. all(ieee_is_finite(u_p)) .or. maxval(abs(u_p)) > 1d20) then
+                  print *, 'Diverged at step ', istep, ' time ', ttime
+                  error stop 1
+            end if
             call update_solution(u_p, ue, .true.)
-
-            ! Record initial condition (istep == 0)      
-            istep = 0
-            ttime = 0.0d0 
-            call output
-
-            ! allocate( u_1(max_dof, nelm), u_2(max_dof, nelm) )
-            allocate( rhs_0(max_dof, nelm), rhs_1(max_dof, nelm), rhs_2(max_dof, nelm) )
-            allocate( rhs_curr(max_dof, nelm), rhs_save(max_dof, nelm) )
-            allocate( u_s1(max_dof, nelm), u_s2(max_dof, nelm), u_s3(max_dof, nelm), u_s4(max_dof, nelm) )
-            allocate( stiff_term(max_dof,nelm), flux_term(max_dof,nelm) )
-            allocate( viscous_integral(max_dof,nelm), viscous_flux(max_dof,nelm) )
-
-            ! ! ============================== START TIME LOOP ===============================================
-            dof_accumulated = 0.0d0
-            
-            do istep = ista, iend
-                  ttime = dt * dble(istep)
-                  ! if (mod(istep, 1000) == 0) then
-                  !       write(6, '(a,I0,a,F12.6)') 'Time Step: ', istep, ' Time: ', ttime
-                  ! end if
-                  current_dof = dble(sum(dof)) 
-                  dof_accumulated = dof_accumulated + current_dof
-                  averaged_dof = dof_accumulated / dble(istep - ista + 1)
-
-                  ! --- Step 0: Solve Auxiliary Equation for q ---
-                  call solve_aux_q(u_p, q_p)
-
-                  ! ! --- Strong Stability Preserving Runge-Kutta 3rd order (SSP-RK3) ------------------------------------
-                  ! ! Stage 1
-                  ! call solve_main(u_p, q_p, rhs_0)
-                  ! u_1 = u_p + dt * rhs_0
-
-                  ! ! Stage 2
-                  ! call solve_aux_q(u_1, q_p)
-                  ! call solve_main(u_1, q_p, rhs_1)
-                  ! u_2 = (3.0d0/4.0d0) * u_p + (1.0d0/4.0d0) * u_1 + (1.0d0/4.0d0) * dt * rhs_1
-            
-                  ! ! Stage 3
-                  ! call solve_aux_q(u_2, q_p)
-                  ! call solve_main(u_2, q_p, rhs_2) 
-                  ! u_p = (1.0d0/3.0d0) * u_p + (2.0d0/3.0d0) * u_2 + (2.0d0/3.0d0) * dt * rhs_2
-                  ! -----------------------------------------------------------------------------------------
-
-                  ! --- SSP Runge-Kutta (s=5, k=4) Scheme ------------------------------------
-
-                  ! === Stage 1: Calculate u^(1) ===
-                  call solve_main(u_p, q_p, rhs_curr) 
-                  u_s1 = u_p + 0.39175222700392d0 * dt * rhs_curr
-
-                  ! === Stage 2: Calculate u^(2) ===
-                  call solve_aux_q(u_s1, q_p)
-                  call solve_main(u_s1, q_p, rhs_curr)
-                  u_s2 = 0.44437049406734d0 * u_p + &
-                         0.55562950593266d0 * u_s1 + &
-                         0.36841059262959d0 * dt * rhs_curr
-
-                  ! === Stage 3: Calculate u^(3) ===
-                  call solve_aux_q(u_s2, q_p)
-                  call solve_main(u_s2, q_p, rhs_curr)
-                  u_s3 = 0.62010185138540d0 * u_p + &
-                         0.37989814861460d0 * u_s2 + &
-                         0.25189177424738d0 * dt * rhs_curr
-
-                  ! === Stage 4: Calculate u^(4) ===
-                  call solve_aux_q(u_s3, q_p)
-                  call solve_main(u_s3, q_p, rhs_save) ! <--- Save to rhs_save
-                  u_s4 = 0.17807995410773d0 * u_p + &
-                         0.82192004589227d0 * u_s3 + &
-                         0.54497475021237d0 * dt * rhs_save
-
-                  ! === Stage 5: Calculate u^(n+1) ===
-                  call solve_aux_q(u_s4, q_p)
-                  call solve_main(u_s4, q_p, rhs_curr)
-                  u_p = 0.00683325884039d0 * u_p + &
-                        0.51723167208978d0 * u_s2 + &
-                        0.12759831133288d0 * u_s3 + &
-                        0.34833675773694d0 * u_s4 + &
-                        dt * ( 0.08460416338212d0 * rhs_save + &   ! L(u3) component
-                               0.22600748319395d0 * rhs_curr )     ! L(u4) component
-! ---------------------------------------------------------------------------------------
-
-                  ! --- Update solution at nodes (u_p >> ue) ------------------------------------------------           
-                  call update_solution(u_p, ue, .true.)
-
-                  if (maxval(abs(ue)) > 1.0d20 .or. any(ue /= ue)) then
-                        write(*,*) 
-                        write(*,*) '!!! WARNING: Solution Diverged at Case:', icase
-                        write(*,*) '!!! Simulation skipped remaining steps for this case.'
-                        write(*,*) '!!! Step:', istep, ' Time:', ttime
-                        
-                        l2_error_break = -1.0d0   
-                        linf_error_break = -1.0d0
-                        
-                        exit
-                  end if
-
-                  ! --- Adaptive process (Optional) ----------------------------------------------------------
-                  call sensor_calc_hybrid(mark_flag)
-                  call adapt_mesh(mark_flag)
-                  ! -------------------------------------------------------------------------------------------
-                  
-                  call calc_l2_norm(ttime, current_l2_error)
-                  call calc_linf_norm(ttime, current_linf_error)
-
-                  write(50, '(E16.8, 1X, E16.8, 1X, E16.8)') ttime, current_l2_error, current_linf_error
-
-                  call output
-            end do
-            ! ============================== END TIME LOOP ===============================================
-           
+            call sensor_calc_hybrid(mark_flag)
+            call adapt_mesh(mark_flag)
+            call update_solution(u_p, ue, .true.)
+            call calc_l2_norm(ttime, current_l2_error)
             call calc_linf_norm(ttime, current_linf_error)
-
-            close(50)
-            ! deallocate( u_1, u_2, rhs_0, rhs_1, rhs_2 )
-            deallocate( rhs_curr, rhs_save )
-            deallocate( u_s1, u_s2, u_s3, u_s4 )
-            deallocate( qe, q_p, u_p, ue, nc, xx, nfbc, p_order, dof )
-            deallocate( xi_hat, weight, jac, Mass, inv_Mass_diag, phi, dphi, ddphi, phi_vec )
-            deallocate( flux_term, stiff_term )
-            deallocate( viscous_integral, viscous_flux )
-            deallocate( stiff_matrix )
-            deallocate( mark_flag, err_vals)
-           
-            call CPU_TIME(end_time)
-           
-            write(99, '(E20.12, 1X, E20.12, 1X, E20.12, 1X, F15.6, 1X, E20.12)') &
-                  dlength/nelm, l2_error_break, linf_error_break, end_time - begin_time, averaged_dof
-      
-            write(*,'(a,f15.6,a)') 'Time of operation was ' , end_time - begin_time, ' seconds'
-            write(*,*) 'main program end!'
-
-      end do   
+            write(50,'(3(es22.14,1x))') ttime, current_l2_error, current_linf_error
+            call output
+      end do
+      close(50)
+      averaged_dof = dof_accumulated / dble(iend-ista+1)
+      call cpu_time(end_time)
+      open(99, file='../res/convergence_summary.dat', status='replace')
+      write(99,'(a)') '# hsize L2_Error Linf_Error CPU_Time(s) Averaged_DOF'
+      write(99,'(3(es22.14,1x),f15.6,1x,es22.14)') &
+            dlength/nelm, current_l2_error, current_linf_error, end_time-begin_time, averaged_dof
       close(99)
-      write(*,*) 'All cases finished. See ../res/convergence_summary.dat'
-
+      print *, 'Time of operation (s): ', end_time-begin_time
 contains
+subroutine viscous_rhs(state, result)
+      double precision, intent(in) :: state(:,:)
+      double precision, intent(out) :: result(:,:)
+      call solve_aux_q(state, q_p)
+      call solve_main(state, q_p, result)
+end subroutine
 
 !
 subroutine datain
+      use dg_settings, only: read_element_count, validate_step_settings
       use dimdata
       implicit none
       integer :: i, m
@@ -250,9 +134,14 @@ subroutine datain
       read(10,*) initial_p_order
       read(10,*) max_p
       read(10,*) Reynolds_number
-      nu = 1.0d0 / dble(Reynolds_number)
       read(10,*) d_param
-      close (10)
+      call read_element_count(10, 100, nelm)
+      close(10)
+      call validate_step_settings(ista, iend, dt, initial_p_order, max_p, 5, d_param)
+      if (.not. ieee_is_finite(x_L) .or. .not. ieee_is_finite(x_R) .or. x_R <= x_L) error stop 'Invalid mesh interval'
+
+      if (.not. ieee_is_finite(Reynolds_number) .or. Reynolds_number <= 0d0) error stop 'Invalid Reynolds number'
+      nu = 1d0/Reynolds_number
 
       ! Generate the Mesh
       dlength = x_R - x_L
@@ -281,7 +170,6 @@ subroutine datain
             dof(m) = p_order(m) + 1
       end do
 
-      max_p = max_p   
       max_dof = max_p + 1
 
       ifbc = 2
@@ -491,6 +379,7 @@ subroutine solve_aux_q(u_in, q_out)
       double precision :: u_hat_R, u_hat_L
       double precision, allocatable :: rhs_vec(:), rhs_1st(:), rhs_2nd(:)
 
+      q_out = 0d0
       allocate(rhs_vec(max_dof), rhs_1st(max_dof), rhs_2nd(max_dof))
 
       call update_solution(u_in, ue, .true.)
@@ -556,6 +445,7 @@ subroutine solve_main(u_p_in, q_p_in, rhs_out)
       double precision :: u_left, u_right
       double precision :: f_L, f_R, f_hat_L, f_hat_R
 
+      rhs_out = 0d0
       stiff_term = 0.0d0
       do m = 1, nelm
             do igp = 1, mgp
@@ -715,7 +605,7 @@ subroutine output
       output_snapshot = .false.
       fbase = ''
 
-      if (istep == 0) then
+      if (istep == ista-1) then
             fbase = '../res/initial/output_initial_N' // trim(str_nelm)
             output_snapshot = .true.
       else if (istep == iend / 10) then
@@ -822,7 +712,7 @@ subroutine calc_err_Solution_Jump(err_jump)
       double precision, allocatable :: face_jumps(:)
       
       allocate(face_jumps(0:nelm))
-      face_jumps = 0.0d0, err_jump = 0.0d0
+      face_jumps = 0.0d0
 
       do m = 1, nelm - 1
             face_jumps(m) = abs(ue(1, m+1) - ue(2, m))

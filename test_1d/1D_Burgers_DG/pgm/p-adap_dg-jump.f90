@@ -1,3 +1,5 @@
+include '../../../common/dg_settings.f90'
+include '../../../common/ssprk54.f90'
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 !!!!!!!     1D DG Solver for Burger's Equation                 !!!!!!!
 !!!!!!!     Ibuki Kimura 2025                                  !!!!!!!
@@ -38,10 +40,6 @@ module dimdata
 ! -- Flux Term
       double precision, allocatable :: flux_term(:,:)
 ! -- RHS
-      double precision, allocatable :: rhs(:,:), rhs_0(:,:), rhs_1(:,:), rhs_2(:,:)
-      double precision, allocatable :: u_1(:,:), u_2(:,:)
-      double precision, allocatable :: u_s1(:,:), u_s2(:,:), u_s3(:,:), u_s4(:,:)
-      double precision, allocatable :: rhs_curr(:,:), rhs_save(:,:)
       double precision :: mu_gauss_1, mu_gauss_2, sigma_gauss_1, sigma_gauss_2
 ! -- other
       double precision, allocatable :: err_vals(:)
@@ -52,180 +50,68 @@ module dimdata
       double precision :: d_param
       double precision :: averaged_dof, current_dof, dof_accumulated
       double precision :: current_linf_error
-      double precision, parameter :: pi = 3.1415926653589793d0
+      double precision, parameter :: pi = acos(-1d0)
 end module dimdata
 !
 program DG_solver
       use dimdata
+      use ssprk54, only: rk54_workspace, step_rk54
+      use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
       implicit none
-      integer :: i, m
       double precision :: begin_time, end_time
       integer, allocatable :: mark_flag(:)
+      type(rk54_workspace) :: rk
 
-      ! === setting of parameters ===
-      integer :: icase
-      integer, parameter :: num_cases = 5                 ! the number of test cases
-      integer :: nelm_list(num_cases) = (/ 10, 25, 100, 200, 500 /) ! list of number of elements
-      character(len=64) :: summary_fname
-      ! ====================================
+      call cpu_time(begin_time)
+      call datain
+      allocate(mark_flag(nelm), err_vals(nelm))
+      err_vals = 0d0
+      call set_int_points
+      call set_basis
+      call mak_invMass
+      call mak_convection_matrix
+      allocate(convec_term(max_dof,nelm), flux_term(max_dof,nelm))
+      call set_initial_condition
+      call update_solution(u_p, ue)
+      istep = ista-1
+      ttime = 0d0
+      call output
 
-      summary_fname = '../res/convergence_summary.dat'
-      open(99, file=summary_fname, status='replace')
-      write(99, '(A10, 1X, A20, 1X, A20, 1X, A15, 1X, A15)') '# hsize', 'L2_Error', 'Lin_Error', 'CPU_Time(s)', 'Averaged_DOF'
-
-      do icase = 1, num_cases
-!
-            nelm = nelm_list(icase)
-            call CPU_TIME(begin_time)
-!
-            call datain
-            allocate ( mark_flag(nelm) )
-            allocate ( err_vals(nelm) )
-            err_vals = 0.0d0
-            fname_l2 = '../res/Error/L2_error_history.dat'
-            open(50, file=fname_l2, status='replace')
-            write(50, '(A, 1X, A, 1X, A)') '# Time', 'L2_Error_Norm', 'Linf_Error_Norm'
-!
-            ! write(6,*)'Finish datain'
-            ! write(6,*) '----------------------------------'
-!
-            call set_int_points
-            ! write(6,*)'Finish set_int_points'
-            ! write(6,*) '----------------------------------'
-!
-            call set_basis
-            ! write(6,*)'Finish set_basis'
-            ! write(6,*) '----------------------------------'
-!
-            call mak_invMass
-            ! write(6,*)'Finish mak_invMass'
-            ! write(6,*) '----------------------------------'
-!
-            call set_initial_condition
-            ! write(6,*)'Finish set_initial_condition'
-            ! write(6,*) '----------------------------------'
-!      
-            call mak_convection_matrix
-            ! write(6,*)'Finish mak_convection_matrix'
-            ! write(6,*) '----------------------------------'
-!
-! Recalculate initial solution (u0 >> ue)
+      fname_l2 = '../res/Error/L2_error_history.dat'
+      open(50, file=fname_l2, status='replace')
+      write(50,'(a)') '# Time L2_Error_Norm Linf_Error_Norm'
+      dof_accumulated = 0d0
+      do istep = ista, iend
+            current_dof = dble(sum(dof))
+            dof_accumulated = dof_accumulated + current_dof
+            call step_rk54(u_p, dt, rk, solRHS)
+            ttime = dt * dble(istep-ista+1)
+            if (.not. all(ieee_is_finite(u_p)) ) then
+                  print *, 'Diverged at step ', istep, ' time ', ttime
+                  error stop 1
+            end if
             call update_solution(u_p, ue)
-!
-! Record initial condition (istep == 0)      
-            istep = ista - 1 
-            call output
-!      
-            allocate( u_1(max_dof, nelm), u_2(max_dof, nelm) )
-            allocate( rhs_0(max_dof, nelm), rhs_1(max_dof, nelm), rhs_2(max_dof, nelm) )
-            allocate( convec_term(max_dof,nelm) )
-            allocate( flux_term(max_dof,nelm) )
-
-            ! double precision, allocatable :: u_s1(:,:), u_s2(:,:), u_s3(:,:), u_s4(:,:)
-            ! double precision, allocatable :: rhs_curr(:,:), rhs_save(:,:)
-
-            allocate( u_s1(max_dof, nelm), u_s2(max_dof, nelm), u_s3(max_dof, nelm), u_s4(max_dof, nelm) )
-            allocate( rhs_curr(max_dof, nelm), rhs_save(max_dof, nelm) )
-!
-! ! ============================== START TIME LOOP ===============================================
-            dof_accumulated = 0.0d0
-            do istep = ista, iend
-                  ttime = dt * dble(istep)
-                  if (mod(istep, 500) == 0) then
-                        write(6, '(a,I0,a,F12.6)') 'Time Step: ', istep, ' Time: ', ttime
-                  end if
-                  current_dof = dble(sum(dof)) 
-                  dof_accumulated = dof_accumulated + current_dof
-                  averaged_dof = dof_accumulated / dble(istep - ista + 1)
-
-! ! --- Strong Stability Preserving Runge-Kutta 3rd order (SSP-RK3) --------------------------
-!                   call solRHS(u_p, rhs_0)
-!                   u_1 = u_p + dt * rhs_0
-
-!                   call solRHS(u_1, rhs_1)
-!                   u_2 = (3.0d0/4.0d0) * u_p + (1.0d0/4.0d0) * u_1 + (1.0d0/4.0d0) * dt * rhs_1
-            
-!                   call solRHS(u_2, rhs_2) 
-!                   u_p = (1.0d0/3.0d0) * u_p + (2.0d0/3.0d0) * u_2 + (2.0d0/3.0d0) * dt * rhs_2
-! ! ------------------------------------------------------------------------------------------
-
-! --- SSP Runge-Kutta (s=5, k=4) Scheme ------------------------------------
-! Based on the provided table (Alpha and Beta matrices)
-! u_p corresponds to u^(0)
-
-                  ! === Stage 1: Calculate u^(1) ===
-                  call solRHS(u_p, rhs_curr) 
-                  u_s1 = u_p + 0.39175222700392d0 * dt * rhs_curr
-
-                  ! === Stage 2: Calculate u^(2) ===
-                  call solRHS(u_s1, rhs_curr)
-                  u_s2 = 0.44437049406734d0 * u_p + &
-                         0.55562950593266d0 * u_s1 + &
-                         0.36841059262959d0 * dt * rhs_curr
-
-                  ! === Stage 3: Calculate u^(3) ===
-                  call solRHS(u_s2, rhs_curr)
-                  u_s3 = 0.62010185138540d0 * u_p + &
-                         0.37989814861460d0 * u_s2 + &
-                         0.25189177424738d0 * dt * rhs_curr
-
-                  ! === Stage 4: Calculate u^(4) ===
-                  call solRHS(u_s3, rhs_save) ! <--- Save to rhs_save
-                  
-                  u_s4 = 0.17807995410773d0 * u_p + &
-                         0.82192004589227d0 * u_s3 + &
-                         0.54497475021237d0 * dt * rhs_save
-
-                  ! === Stage 5: Calculate u^(n+1) ===
-                  call solRHS(u_s4, rhs_curr)
-
-                  u_p = 0.00683325884039d0 * u_p + &
-                        0.51723167208978d0 * u_s2 + &
-                        0.12759831133288d0 * u_s3 + &
-                        0.34833675773694d0 * u_s4 + &
-                        dt * ( 0.08460416338212d0 * rhs_save + &   ! L(u3) component
-                               0.22600748319395d0 * rhs_curr )     ! L(u4) component
-! ---------------------------------------------------------------------------------------
-
-! --- Update solution at nodes (u_p >> ue) ------------------------------------------------           
-                  call update_solution(u_p, ue)
-! --- Adaptive method ----------------------------------------------------------------------
-                  call sensor_calc_hybrid(mark_flag)
-                  call adapt_mesh(mark_flag)
-! -------------------------------------------------------------------------------------------
-                  call calc_l2_norm(ttime, current_l2_error)
-                  call calc_linf_norm(ttime, current_linf_error)
-                  write(50, '(E16.8, 1X, E16.8, 1X, E16.8)') ttime, current_l2_error, current_linf_error
-
-                  call output
-            end do
-! ============================== END TIME LOOP ===============================================
-!           
+            call sensor_calc_hybrid(mark_flag)
+            call adapt_mesh(mark_flag)
+            call update_solution(u_p, ue)
+            call calc_l2_norm(ttime, current_l2_error)
             call calc_linf_norm(ttime, current_linf_error)
-
-            close(50)
-            deallocate( u_1, u_2, rhs_0, rhs_1, rhs_2 )
-            deallocate( u_s1, u_s2, u_s3, u_s4, rhs_curr, rhs_save )
-            deallocate( u_p, ue, nc, xx, nfbc, ffbc, p_order, dof )
-            deallocate( xi_hat, weight, jac, Mass, inv_Mass_diag, phi, dphi, ddphi, phi_vec )
-            deallocate( convec_matrix )
-            deallocate( convec_term, flux_term )
-            deallocate( mark_flag, err_vals)
-!
-            call CPU_TIME(end_time)
-!           
-            write(99, '(E20.12, 1X, E20.12, 1X, E20.12, 1X, F15.6, 1X, E20.12)') &
-                  dlength/nelm, current_l2_error, current_linf_error, end_time - begin_time, averaged_dof
-      
-            write(*,'(a,f15.6,a)') 'Time of operation was ' , end_time - begin_time, ' seconds'
-            write(*,*) 'main program end!'
-            
-      end do   
+            write(50,'(3(es22.14,1x))') ttime, current_l2_error, current_linf_error
+            call output
+      end do
+      close(50)
+      averaged_dof = dof_accumulated / dble(iend-ista+1)
+      call cpu_time(end_time)
+      open(99, file='../res/convergence_summary.dat', status='replace')
+      write(99,'(a)') '# hsize L2_Error Linf_Error CPU_Time(s) Averaged_DOF'
+      write(99,'(3(es22.14,1x),f15.6,1x,es22.14)') &
+            dlength/nelm, current_l2_error, current_linf_error, end_time-begin_time, averaged_dof
       close(99)
-      write(*,*) 'All cases finished. See ../res/convergence_summary.dat'
+      print *, 'Time of operation (s): ', end_time-begin_time
 contains
 !
 subroutine datain
+      use dg_settings, only: read_element_count, validate_step_settings
       use dimdata
       implicit none
       integer :: i, m
@@ -239,7 +125,10 @@ subroutine datain
       read(10,*) initial_p_order
       read(10,*) max_p_allowed
       read(10,*) d_param
-      close (10)
+      call read_element_count(10, 10, nelm)
+      close(10)
+      call validate_step_settings(ista, iend, dt, initial_p_order, max_p_allowed, 5, d_param)
+      if (.not. ieee_is_finite(x_L) .or. .not. ieee_is_finite(x_R) .or. x_R <= x_L) error stop 'Invalid mesh interval'
 ! Generate the Mesh
       dlength = x_R - x_L
       ddl = dble(dlength/nelm)
@@ -470,7 +359,7 @@ subroutine set_initial_condition
 
       write(6,*) '--- Initial Condition Setup ---'
       write(6,*) 'Type: Sine Wave for Burgers Equation'
-      write(6,*) 'u(x,0) = sin(x)'
+      write(6,*) 'u(x,0) = 0.25 + 0.5*sin(pi*x)'
       write(6,*) '-------------------------------'
 
       do m = 1, nelm

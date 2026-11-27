@@ -7,3 +7,4 @@
 3               ! Max p-order
 500             ! Reynolds_number
 10              ! d_parameter
+100             ! nelm
