@@ -1,3 +1,9 @@
+include '../../common/ssprk3.f90'
+include '../../common/dg_debug.f90'
+include '../../common/dg_settings.f90'
+include '../../common/triangle_mesh.f90'
+include '../../common/triangle_basis.f90'
+include '../../common/dg_quadrature.f90'
 module dimdata
 	implicit none
 ! -- subroutine datain
@@ -8,12 +14,13 @@ module dimdata
       integer :: ista, iend, istep
       double precision, allocatable :: P_coef(:,:)
       double precision :: time, dt, d_param
-      integer :: edge_count, n1, n2, n3, nA, nB, max_dof
-      double precision, allocatable :: local_edge(:,:,:)
+      integer :: nA, nB, max_dof, output_stride
+      logical :: debug_output
+
       integer, allocatable :: neighbor_element(:,:), neighbor_edge(:,:)
       double precision, allocatable :: jacmat(:,:,:), jac(:), inv_jac(:,:,:)
       double precision, allocatable :: nx(:,:), ny(:,:)
-      double precision, allocatable :: bdc_val(:)
+
       integer, allocatable :: bdc_nodes(:,:), p_order(:), dof(:)
       integer, allocatable :: edge_tag(:,:)
       integer, allocatable :: bdc_tag(:)
@@ -27,8 +34,8 @@ module dimdata
       double precision, allocatable :: s_hat(:), w_hat(:), jac_line(:,:)
 
 ! -- subroutine make_basisfunc
-      double precision, allocatable :: phi(:,:), dphi(:,:,:), shp(:,:), dshp(:,:,:)
-      double precision, allocatable :: shp_edge(:,:,:), phi_edge(:,:,:)
+      double precision, allocatable :: shp(:,:), dshp(:,:,:), vertex_basis(:,:)
+      double precision, allocatable :: shp_edge(:,:,:)
       integer :: igp_line, igp
 
 ! -- subroutine makeLHS
@@ -40,7 +47,6 @@ module dimdata
 ! -- subroutine solve_rhs
       double precision, allocatable :: vol_term(:,:), line_term(:,:), source_term(:,:)
       double precision :: alpha
-      double precision, allocatable :: u_1(:,:), u_2(:,:), rhs_0(:,:), rhs_1(:,:), rhs_2(:,:)
       double precision, allocatable :: qp(:,:,:), qe(:,:,:)
       double precision :: kappa
 
@@ -64,104 +70,59 @@ end module dimdata
 !------------------------				 MAIN PROGRAM 			------------------------------
 !
 program main
+      use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+      use triangle_basis, only: tabulate_basis, basis_values, vertex_xi, vertex_eta
+      use ssprk3, only: step_rk3
+      use dg_debug, only: write_mesh_debug, write_initial_debug, write_rhs_debug
+      use dg_quadrature, only: triangle_rule, line_rule
 	use dimdata
 	implicit none
 	double precision :: begin_time, end_time
-      integer :: i, m
-      integer :: required_degree, target_rule, achieved_degree
-      integer :: required_line_points
+      double precision, allocatable :: stage(:,:), rhs(:,:)
 	
       call CPU_TIME(begin_time)
       pi = acos(-1.0d0)
       
       call datain
       
-      allocate(u_1(max_dof, nelm), u_2(max_dof, nelm))
-      allocate(rhs_0(max_dof, nelm), rhs_1(max_dof, nelm), rhs_2(max_dof, nelm))
+      allocate(stage(max_dof,nelm), rhs(max_dof,nelm))
       allocate(u_dg(3,nelm))
 
-      required_degree = 3 * p_max + (p_max - 1)
-      required_line_points = (3 * p_max + 1 + 1) / 2 
-
-      target_rule = 1
-      do
-            call dunavant_degree(target_rule, achieved_degree)
-            if (achieved_degree >= required_degree .or. target_rule == 20) exit
-            target_rule = target_rule + 1
-      end do
-      print *, "2. Target rule determined: ", target_rule
-
-      call set_vol_intpoints(target_rule)
-      print *, "3. set_vol_intpoints finished. mgp = ", mgp
-
-      call set_line_intpoints(required_line_points)
-      print *, "4. set_line_intpoints finished. mgp_line = ", mgp_line
-
-      allocate( phi(max_dof, mgp), dphi(max_dof, 2, mgp), shp(max_dof, mgp), dshp(max_dof, 2, mgp) )
-      allocate( phi_edge(max_dof, mgp_line, 3), shp_edge(max_dof, mgp_line, 3) )
-      allocate( ue(mgp, nelm), ue_edge(mgp_line, 3, nelm), qe(2, mgp, nelm) )
-      
-	call make_basisfunc 
+      call triangle_rule(max(1, 4*p_max-1), xi_hat, eta_hat, weight)
+      call line_rule(max(1,(3*p_max+2)/2), s_hat, w_hat)
+      mgp = size(weight)
+      mgp_line = size(w_hat)
+      allocate(shp(max_dof,mgp), dshp(max_dof,2,mgp), shp_edge(max_dof,mgp_line,3))
+      allocate(vertex_basis(max_dof,3), ue(mgp,nelm), ue_edge(mgp_line,3,nelm))
+      allocate(qe(2,mgp,nelm))
+      call tabulate_basis(p_max, P_coef, xi_hat, eta_hat, s_hat, shp, dshp, shp_edge)
+      call basis_values(p_max, P_coef, vertex_xi, vertex_eta, vertex_basis)
       call makeLHS
 
-      open(40, file='../txt_out/L2_error.dat', status='replace')
-      write(40, '(A)') 'Step, Time, L2_Error'
-      close(40)
 
       call set_initial_condition
-      istep = 0; time = 0.0d0
+      if (debug_output) then
+            call write_mesh_debug(neighbor_element, masmat)
+            call write_initial_debug(up)
+      end if
+      istep = ista-1; time = 0.0d0
       call output(istep, time)
-      istep = ista
-
       do istep = ista, iend
-            time = dt * dble(istep)
-            if (MOD(istep, 10) == 0) then
-                  write(6, '(a,I0,a,F12.6)') 'Time Step: ', istep, ' Time: ', time
-                  call output(istep, time)
-            end if
-
-            ! if (istep == 1) then
-            !       stop 
-            !       ! write(6,*), "Stop program to check INITIAL Cond"
-            ! endif
-
-	      ! --- Strong Stability Preserving Runge-Kutta 3rd order (SSP-RK3) ------------------------------------
-            ! Stage 1
-            call solve_aux_q(up, qp)
-            call solve_rhs(qp, up, rhs_0)
-            u_1 = up + dt * rhs_0
-            ! open(66, file='debug_stage1.dat', status='unknown')
-            ! write(66,*) 'Stage 1: up and rhs_0'
-            ! do i = 1, max_dof
-            !       write(66,*) i, up(i,:), rhs_0(i,:)
-            ! end do
-            ! close(66)
-
-            ! Stage 2
-            call solve_aux_q(u_1, qp)
-            call solve_rhs(qp, u_1, rhs_1)
-            u_2 = (3.0d0/4.0d0) * up + (1.0d0/4.0d0) * u_1 + (1.0d0/4.0d0) * dt * rhs_1
-
-            ! Stage 3
-            call solve_aux_q(u_2, qp)
-            call solve_rhs(qp, u_2, rhs_2) 
-            up = (1.0d0/3.0d0) * up + (2.0d0/3.0d0) * u_2 + (2.0d0/3.0d0) * dt * rhs_2
-            ! -----------------------------------------------------------------------------------------
-
-            call update_solution(up, ue)
-            call node_value(up, u_dg)
-
-! --- Adaptive process (Optional) ----------------------------------------------------------
+            call step_rk3(up, time, dt, stage, rhs, spatial_rhs)
+            time = dt * dble(istep - ista + 1)
+            call edge_value(up, ue_edge)
             call sensor_calc_hybrid()
             call adapt_mesh()
-! -------------------------------------------------------------------------------------------
-
-            if (ANY(ABS(u_dg) > 10.0d0**3)) then
-                  write(*,*) '!!! Step:', istep, ' Time:', time
-                  write(*,*) '!!! Unphysical solution detected. Terminating simulation.'                      
-                  stop
+            call update_solution(up, ue)
+            call node_value(up, u_dg)
+            if (.not. all(ieee_is_finite(up)) .or. any(abs(u_dg) > 10.0d0**3)) then
+                  print *, 'Unphysical solution at step ', istep, ' time ', time
+                  error stop 1
             end if
-
+            if (mod(istep, output_stride) == 0 .or. istep == iend) then
+                  write(*,'(a,I0,a,F12.6)') 'Time Step: ', istep, ' Time: ', time
+                  call output(istep, time)
+            end if
       end do
       
 	call CPU_TIME(end_time)
@@ -170,223 +131,77 @@ program main
 	write(*,*) 'main program end!'
 !-------------------------------------------------------------------------------
 contains
+subroutine spatial_rhs(state, stage_time, result)
+      double precision, intent(in) :: state(:,:), stage_time
+      double precision, intent(out) :: result(:,:)
+      call solve_aux_q(state, qp)
+      call solve_rhs(qp, state, result)
+end subroutine
+
 subroutine datain
+      use dg_settings, only: read_time_settings
+      use triangle_mesh, only: read_triangles, find_neighbors, triangle_geometry
       use dimdata
       implicit none
-      integer :: i, j, k, ios, m
-      integer :: total_parts
-      character(len=256) :: buffer, mesfile, bdcfile, outfile, outfile_vtk, basisfile, inpfile
-      double precision :: dx, dy, len_edge, x1, y1, x2, y2, x3, y3
-      integer :: elm_id, elm_type, ntags, dummy, tag1
-      ! integer, allocatable :: bdc_tag(:)
-      integer :: tags_val(10)
+      integer :: unit, i, j, m
+      integer, allocatable :: tags(:,:)
+      character(512) :: mesfile, basisfile, inpfile
 
-      open(9, file = '../data/file.dat', status = 'old' )
-      read(9,'(a)') mesfile
-      read(9,'(a)') basisfile
-      read(9,'(a)') inpfile
-      close(9)
+      open(newunit=unit, file='../data/file.dat', status='old', action='read')
+      read(unit,'(a)') mesfile
+      read(unit,'(a)') basisfile
+      read(unit,'(a)') inpfile
+      close(unit)
+      call read_time_settings(inpfile, ista, iend, dt, p_ini, p_max, d_param, output_stride, debug_output, kappa)
+      call read_triangles(mesfile, xx, nc, bdc_nodes, tags)
+      nnode = size(xx,2)
+      nelm = size(nc,2)
+      nbdc = size(bdc_nodes,2)
+      max_dof = (p_max+1)*(p_max+2)/2
 
-      open(10, file = mesfile, status = 'old', action='read')
-
-      do
-            read(10, '(a)') buffer
-            if (trim(buffer) == '$Nodes') exit
-      end do
-
-      read(10,*) nnode       ! Total Number of Nodes
-      allocate( xx(2,nnode) )
-
-      do i = 1, nnode
-            read(10,*) dummy, xx(1,i), xx(2,i)
-      end do
-
-      read(10,*)             ! $EndNodes
-
-      do
-            read(10, '(a)', iostat=ios) buffer
-            if (trim(buffer) == '$Elements') exit
-            if (ios /= 0) stop 'Error: $Elements section not found.'
-      end do
-
-      read(10, *) total_parts
-      print *, "Total entries in mesh file:", total_parts
-
-      nelm = 0; nbdc = 0
-      do k = 1, total_parts
-            read(10, '(a)') buffer
-            read(buffer, *) elm_id, elm_type, ntags
-        
-            select case (elm_type)
-            case (1) 
-                  nbdc = nbdc + 1
-            case (2)
-                  nelm = nelm + 1
-            end select
-      end do
-
-      print *, "  - Domain Elements (Triangles):", nelm
-      print *, "  - Boundary Elements (Edges):  ", nbdc
-
-      open(12, file = inpfile, status = 'old', action='read')
-      read(12,*) ista
-      read(12,*) iend
-      read(12,*) dt
-      read(12,*) kappa
-      read(12,*) p_ini
-      read(12,*) p_max
-      read(12,*) d_param
-      close(12)
-!
-      max_dof = (p_max + 1) * (p_max + 2) / 2
-!
-      allocate( P_coef(max_dof, max_dof) )
-      allocate( nc(3, nelm) )      
-      allocate( jac(nelm) )
-      allocate( inv_jac(2,2,nelm), jacmat(2,2,nelm), local_edge(3,2,nelm), neighbor_element(3,nelm), neighbor_edge(3,nelm) )
-      allocate( nx(3,nelm), ny(3,nelm), jac_line(3,nelm) )
-      allocate( bdc_val(nbdc), bdc_nodes(2, nbdc) )
-      allocate( up(max_dof, nelm) )
-      allocate( vol_term(max_dof, nelm), line_term(max_dof, nelm) , source_term(max_dof, nelm))
-      allocate( masmat(max_dof, max_dof, nelm), inv_mass_diag(max_dof, nelm) )
-      allocate( dof(nelm) )
-      allocate( p_order(nelm), mark_flag(nelm), err_vals(nelm) )
-      allocate( qp(2,max_dof,nelm) )
-      allocate( bdc_tag(nbdc) )
-
-      p_order(:) = p_ini
-      dof(:) = (p_ini + 1) * (p_ini + 2) / 2
-      bdc_val(:) = 0.0d0 
-
-      rewind(10)    
-      do
-            read(10, '(a)') buffer
-            if (trim(buffer) == '$Elements') exit
-      end do
-      read(10, *) total_parts
-
-      nelm = 0; nbdc = 0
-
-      do k = 1, total_parts
-            read(10, '(a)') buffer
-            read(buffer, *) elm_id, elm_type, ntags
-
-            select case (elm_type)
-            case (1)
-                  nbdc = nbdc + 1 
-                  if (ntags > 0) then
-                        read(buffer, *) dummy, dummy, dummy, (tags_val(i), i=1, ntags), n1, n2
-                        tag1 = tags_val(1)
-                        do i = 1, ntags
-                              if (tags_val(i) == 2 .or. tags_val(i) == 4) then
-                                    tag1 = tags_val(i)
-                              end if
-                        end do
-                  else
-                        read(buffer, *) dummy, dummy, dummy, n1, n2
-                        tag1 = 0
-                  end if
-                  bdc_nodes(1,nbdc) = n1; bdc_nodes(2,nbdc) = n2
-                  bdc_tag(nbdc) = tag1            
-            case (2)
-                  nelm = nelm + 1
-                  read(buffer, *) dummy, dummy, dummy, (dummy, i=1, ntags), n1, n2, n3
-                  nc(1,nelm) = n1; nc(2,nelm) = n2; nc(3,nelm) = n3
-            end select
-      end do
-
-      close(10)
-
-      open(11, file = basisfile, status = 'old', action='read')
-      P_coef = 0.0d0
+      allocate(P_coef(max_dof,max_dof))
+      open(newunit=unit, file=basisfile, status='old', action='read')
+      P_coef = 0d0
       do i = 1, max_dof
-            read(11, *) (P_coef(i, j), j = 1, i)
-      end do      
-      close(11)
-
-      do m = 1, nelm
-            edge_count = 0
-            n1 = nc(1,m); n2 = nc(2,m); n3 = nc(3,m)
-            
-            edge_count = edge_count + 1
-            local_edge(edge_count,1,m) = min(n1,n2); local_edge(edge_count,2,m) = max(n1,n2) ! 1
-
-            edge_count = edge_count + 1
-            local_edge(edge_count,1,m) = min(n2,n3); local_edge(edge_count,2,m) = max(n2,n3) ! 2
-
-            edge_count = edge_count + 1
-            local_edge(edge_count,1,m) = min(n3,n1); local_edge(edge_count,2,m) = max(n3,n1) ! 3
+            read(unit,*) P_coef(i,:i)
       end do
+      close(unit)
 
-      allocate(edge_tag(3, nelm))
-      edge_tag(:,:) = 0
-      
+      allocate(neighbor_element(3,nelm), neighbor_edge(3,nelm))
+      call find_neighbors(nnode, nc, neighbor_element, neighbor_edge)
+
+      allocate(jacmat(2,2,nelm), jac(nelm), inv_jac(2,2,nelm))
+      allocate(nx(3,nelm), ny(3,nelm), jac_line(3,nelm))
+      call triangle_geometry(xx, nc, jacmat, jac, inv_jac, nx, ny, jac_line)
+
+      ! Preserve the legacy boundary selection across all Gmsh tags.
+      allocate(bdc_tag(nbdc), edge_tag(3,nelm))
+      bdc_tag = 0
+      if (size(tags,1) > 0) bdc_tag = tags(1,:)
+      do i = 1, size(tags,1)
+            where (tags(i,:) == 2 .or. tags(i,:) == 4) bdc_tag = tags(i,:)
+      end do
+      edge_tag = 0
       do m = 1, nelm
-            do ie = 1, 3
-                  nA = local_edge(ie, 1, m)
-                  nB = local_edge(ie, 2, m)
+            do i = 1, 3
+                  if (neighbor_element(i,m) /= 0) cycle
+                  nA = nc(i,m)
+                  nB = nc(mod(i,3)+1,m)
                   do j = 1, nbdc
-                        if (min(bdc_nodes(1,j), bdc_nodes(2,j)) == nA .and. &
-                            max(bdc_nodes(1,j), bdc_nodes(2,j)) == nB) then
-                              edge_tag(ie, m) = bdc_tag(j)
-                              exit
-                        end if
-                  end do
-            end do
-      end do
-      
-      neighbor_element(:,:) = 0; neighbor_edge(:,:) = 0
-      do m = 1, nelm
-            do i = 1, nelm
-                  if (m == i) cycle
-                  do j = 1, 3
-                        do k = 1, 3
-                              if (local_edge(j,1,m) == local_edge(k,1,i) .and. local_edge(j,2,m) == local_edge(k,2,i)) then
-                                    neighbor_element(j,m) = i; neighbor_edge(j,m) = k
-                              end if
-                        end do
+                        if (min(nA,nB) /= minval(bdc_nodes(:,j))) cycle
+                        if (max(nA,nB) /= maxval(bdc_nodes(:,j))) cycle
+                        edge_tag(i,m) = bdc_tag(j)
+                        exit
                   end do
             end do
       end do
 
-      open(88, file='../debug/neighbor_info.dat', status='unknown')
-      do m = 1, nelm
-            write(88, '(i8, 3(i8, i8))') m, (neighbor_element(j,m), j=1,3)
-      end do
-      close(88)
-
-      do m = 1, nelm
-            x1 = xx(1,nc(1,m)); y1 = xx(2,nc(1,m))
-            x2 = xx(1,nc(2,m)); y2 = xx(2,nc(2,m))
-            x3 = xx(1,nc(3,m)); y3 = xx(2,nc(3,m))
-
-            jacmat(1,1,m) = x2 - x1; jacmat(1,2,m) = x3 - x1
-            jacmat(2,1,m) = y2 - y1; jacmat(2,2,m) = y3 - y1
-            
-            jac(m) = jacmat(1,1,m) * jacmat(2,2,m) - jacmat(1,2,m) * jacmat(2,1,m)
-            
-            if (jac(m) < 0.0d0) then
-                  write(*,*) '!!! Warning: Negative Jacobian detected in element ', m
-                  write(*,*) '!!! Check node ordering and mesh quality.'
-            end if
-            
-            inv_jac(1,1,m) = jacmat(2,2,m) / jac(m); inv_jac(1,2,m) = -jacmat(1,2,m) / jac(m)
-            inv_jac(2,1,m) = -jacmat(2,1,m) / jac(m); inv_jac(2,2,m) = jacmat(1,1,m) / jac(m)
-
-            do ie = 1, 3
-                  if (ie == 3) then
-                        nA = nc(ie-2,m); nB = nc(ie,m)
-                  else
-                        nA = nc(ie+1,m); nB = nc(ie,m)
-                  end if
-
-                  dx = xx(1,nA) - xx(1,nB);  dy = xx(2,nA) - xx(2,nB)
-                  len_edge = sqrt(dx**2 + dy**2)
-                  nx(ie,m) = dy / len_edge;  ny(ie,m) = -dx / len_edge
-                  jac_line(ie,m) = len_edge / 2.0d0
-            enddo
-      enddo
-
+      allocate(p_order(nelm), dof(nelm), mark_flag(nelm), err_vals(nelm))
+      allocate(up(max_dof,nelm), vol_term(max_dof,nelm), line_term(max_dof,nelm))
+      allocate(masmat(max_dof,max_dof,nelm), inv_mass_diag(max_dof,nelm))
+      allocate(qp(2,max_dof,nelm), source_term(max_dof,nelm))
+      p_order = p_ini
+      dof = (p_ini + 1)*(p_ini + 2)/2
 end subroutine datain
 ! -------------------------------------------------------------------------------
 !
@@ -400,7 +215,7 @@ subroutine output(step, current_time)
       integer :: i, m, node_id
       double precision :: l2_error, x_g, u_h
       
-      write(file_disc, '(a,i5.5,a)') '../vtk_disc/result_disc_', step, '.vtk'
+      write(file_disc, '(a,i0.5,a)') '../vtk_disc/result_disc_', step, '.vtk'
       open(22, file=trim(file_disc), status='unknown')
       write(22, '(a)') '# vtk DataFile Version 3.0'
       write(22, '(a,f12.6)') 'Discontinuous DG Output at time = ', current_time
@@ -434,7 +249,7 @@ subroutine output(step, current_time)
             end do
       end do
 
-      write(file_vtk, '(a,i5.5,a)') '../vtk_pmap/result_pmap_', step, '.vtk'
+      write(file_vtk, '(a,i0.5,a)') '../vtk_pmap/result_pmap_', step, '.vtk'
       
       open(30, file=trim(file_vtk), status='unknown')
       write(30, '(a)') '# vtk DataFile Version 3.0'
@@ -467,151 +282,6 @@ subroutine output(step, current_time)
 
 end subroutine output
 !
-subroutine set_vol_intpoints(rule)
-      use dimdata
-      implicit none
-      integer, intent(in) :: rule
-      integer :: order_num, i
-      double precision, allocatable :: xy(:,:), w(:)
-
-      call dunavant_order_num(rule, order_num)
-      mgp = order_num
-
-      if (allocated(xi_hat)) deallocate(xi_hat)
-      if (allocated(eta_hat)) deallocate(eta_hat)
-      if (allocated(weight)) deallocate(weight)
-      allocate( xi_hat(mgp), eta_hat(mgp), weight(mgp) )
-      
-      allocate( xy(2, mgp), w(mgp) )
-
-      call dunavant_rule(rule, order_num, xy, w)
-
-      do i = 1, mgp
-            xi_hat(i)  = xy(1, i)
-            eta_hat(i) = xy(2, i)
-            weight(i)  = 0.5d0 * w(i) 
-      end do
-
-      deallocate(xy, w)
-end subroutine set_vol_intpoints
-!
-subroutine set_line_intpoints(n_points)
-      use dimdata
-      implicit none
-      integer, intent(in) :: n_points
-      double precision, allocatable :: x_temp(:), w_temp(:)
-
-      mgp_line = n_points
-
-      if (allocated(s_hat)) deallocate(s_hat)
-      if (allocated(w_hat)) deallocate(w_hat)
-      allocate(s_hat(mgp_line), w_hat(mgp_line))
-      
-      allocate(x_temp(mgp_line), w_temp(mgp_line))
-
-      call get_gauss_legendre(mgp_line, x_temp, w_temp)
-
-      s_hat(:) = x_temp(:)
-      w_hat(:) = w_temp(:)
-
-      deallocate(x_temp, w_temp)
-      
-end subroutine set_line_intpoints
-! -------------------------------------------------------------------------------
-subroutine make_basisfunc
-	use dimdata
-	implicit none
-      integer :: m, i, j
-      double precision :: xi_e, eta_e
-      
-      phi(:,:) = 0.0d0; dphi(:,:,:) = 0.0d0; shp(:,:) = 0.0d0; dshp(:,:,:) = 0.0d0
-      shp_edge(:,:,:) = 0.0d0; phi_edge(:,:,:) = 0.0d0	
-! ---------------------------- basis functions on area -------------------------------------------------------------
-	do igp = 1, mgp
-            phi(1,igp) = 1.0d0
-            dphi(1,1,igp) = 0.0d0; dphi(1,2,igp) = 0.0d0
-            if (p_max >= 1) then
-                  phi(2,igp) = xi_hat(igp)
-                  phi(3,igp) = eta_hat(igp)
-                  dphi(2,1,igp) = 1.0d0; dphi(2,2,igp) = 0.0d0
-                  dphi(3,1,igp) = 0.0d0; dphi(3,2,igp) = 1.0d0
-            endif
-            
-            if (p_max >= 2) then
-                  phi(4,igp) = xi_hat(igp)**2
-                  phi(5,igp) = xi_hat(igp)*eta_hat(igp)
-                  phi(6,igp) = eta_hat(igp)**2
-                  dphi(4,1,igp) = 2.0d0 * xi_hat(igp); dphi(4,2,igp) = 0.0d0
-                  dphi(5,1,igp) = eta_hat(igp); dphi(5,2,igp) = xi_hat(igp)
-                  dphi(6,1,igp) = 0.0d0; dphi(6,2,igp) = 2.0d0 * eta_hat(igp)
-            endif
-            
-            if (p_max >= 3) then
-                  phi(7,igp) = xi_hat(igp)**3
-                  phi(8,igp) = xi_hat(igp)**2 * eta_hat(igp)
-                  phi(9,igp) = xi_hat(igp) * eta_hat(igp)**2
-                  phi(10,igp) = eta_hat(igp)**3
-                  dphi(7,1,igp) = 3.0d0 * xi_hat(igp)**2; dphi(7,2,igp) = 0.0d0
-                  dphi(8,1,igp) = 2.0d0 * xi_hat(igp) * eta_hat(igp); dphi(8,2,igp) = xi_hat(igp)**2
-                  dphi(9,1,igp) = eta_hat(igp)**2; dphi(9,2,igp) = 2.0d0 * xi_hat(igp) * eta_hat(igp)
-                  dphi(10,1,igp) = 0.0d0; dphi(10,2,igp) = 3.0d0 * eta_hat(igp)**2
-            end if
-            do i = 1, max_dof
-                  do j = 1, i  
-                        shp(i,igp) = shp(i,igp) + P_coef(i,j) * phi(j,igp)
-                        
-                        dshp(i,1,igp) = dshp(i,1,igp) + P_coef(i,j) * dphi(j,1,igp)
-                        dshp(i,2,igp) = dshp(i,2,igp) + P_coef(i,j) * dphi(j,2,igp)
-                  end do
-            end do
-      
-      end do
-! ---------------------------- basis functions on edges ------------------------------------------------------------- 
-      do ie = 1, 3
-            do igp_line = 1, mgp_line
-                  select case (ie)
-                  case (1)
-                        xi_e = 0.5d0 * (1.0d0 + s_hat(igp_line))
-                        eta_e = 0.0d0
-                  case (2)
-                        xi_e = 0.5d0 * (1.0d0 - s_hat(igp_line))
-                        eta_e = 0.5d0 * (1.0d0 + s_hat(igp_line))
-                  case (3)
-                        xi_e = 0.0d0
-                        eta_e = 0.5d0 * (1.0d0 - s_hat(igp_line))
-                  end select
-                  if (p_max >= 0) then
-                        phi_edge(1, igp_line, ie) = 1.0d0
-                  endif
-                  
-                  if (p_max >= 1) then
-                        phi_edge(2, igp_line, ie) = xi_e
-                        phi_edge(3, igp_line, ie) = eta_e
-                  endif
-                  
-                  if (p_max >= 2) then
-                        phi_edge(4, igp_line, ie) = xi_e**2
-                        phi_edge(5, igp_line, ie) = xi_e * eta_e
-                        phi_edge(6, igp_line, ie) = eta_e**2
-                  endif
-                  if (p_max >= 3) then
-                        phi_edge(7, igp_line, ie) = xi_e**3
-                        phi_edge(8, igp_line, ie) = xi_e**2 * eta_e
-                        phi_edge(9, igp_line, ie) = xi_e * eta_e**2
-                        phi_edge(10, igp_line, ie) = eta_e**3
-                  end if
-            
-                  do i = 1, max_dof
-                        do j = 1, i
-                              shp_edge(i, igp_line, ie) = shp_edge(i, igp_line, ie) &
-                                                  + P_coef(i, j) * phi_edge(j, igp_line, ie)
-                        end do
-                  end do
-            end do
-      end do            
-! ----------------------------------------------------------------------------------------------------------------------
-!
-end subroutine make_basisfunc
 !
 subroutine set_initial_condition
       use dimdata
@@ -693,11 +363,6 @@ subroutine set_initial_condition
       !       end if
       ! end do
 
-      open(77, file='../debug/initial_condition.dat', status='unknown')
-      do m = 1, nelm
-            write(77, '(I8, 100E15.7)') m, up(:,m)
-      end do
-      close(77)
 !
       call update_solution(up, ue)
       call edge_value(up, ue_edge)
@@ -728,15 +393,6 @@ subroutine makeLHS
             end do
       end do
       
-      open(99, file='../debug/massmatrix.dat', status='unknown')
-      do m = 1, nelm
-            write(99, '(A, I8)') 'Element: ', m
-            do i = 1, max_dof
-                  write(99, '(100E15.7)') (masmat(i,j,m), j=1, max_dof)
-            end do
-            write(99, *) 
-      end do
-      close(99)
       
 end subroutine makeLHS
 ! ------------------------------------------------------------------------------
@@ -1019,43 +675,14 @@ subroutine node_value(up_in, u_dg_out)
       double precision, intent(out) :: u_dg_out(:,:)
       
       integer :: m, k, i, j, node_id
-      double precision :: xi, eta, val
-      double precision :: phi_node(max_dof), shp_node(max_dof)
+      double precision :: val
       logical :: is_dirichlet
             
       u_dg_out(:,:) = 0.0d0
      
       do m = 1, nelm
             do k = 1, 3
-                  if (k == 1) then
-                        xi = 0.0d0; eta = 0.0d0
-                  else if (k == 2) then
-                        xi = 1.0d0; eta = 0.0d0
-                  else
-                        xi = 0.0d0; eta = 1.0d0
-                  end if
-                  
-                  if (max_dof >= 1) then
-                        phi_node(1) = 1.0d0
-                  end if
-                  if (max_dof >= 3) then
-                        phi_node(2) = xi; phi_node(3) = eta
-                  end if
-                  if (max_dof >= 6) then
-                        phi_node(4) = xi**2; phi_node(5) = xi * eta; phi_node(6) = eta**2
-                  end if
-                  
-                  do i = 1, dof(m)
-                        shp_node(i) = 0.0d0
-                        do j = 1, i
-                              shp_node(i) = shp_node(i) + P_coef(i,j) * phi_node(j)
-                        end do
-                  end do
-                  
-                  val = 0.0d0
-                  do i = 1, dof(m)
-                        val = val + shp_node(i) * up_in(i,m)
-                  end do
+                  val = dot_product(vertex_basis(:dof(m),k), up_in(:dof(m),m))
                   
                   node_id = nc(k, m)
                   
@@ -1113,7 +740,6 @@ subroutine calc_err_Solution_Jump(err_jump, ue_edge_in)
       integer :: m, ie_out, m_out, igp_line_out
       double precision :: u_minus, u_plus
 !
-      call edge_value(up, ue_edge)
 !      
       err_jump(:) = 0.0d0
       do m = 1, nelm
@@ -1123,11 +749,11 @@ subroutine calc_err_Solution_Jump(err_jump, ue_edge_in)
                   do igp_line = 1, mgp_line
                         igp_line_out = mgp_line - igp_line + 1
                         if (m_out == 0) then
-                              u_minus = ue_edge(igp_line, ie, m)
+                              u_minus = ue_edge_in(igp_line, ie, m)
                               u_plus = u_minus
                         else
-                              u_minus = ue_edge(igp_line, ie, m)
-                              u_plus = ue_edge(igp_line_out, ie_out, m_out)
+                              u_minus = ue_edge_in(igp_line, ie, m)
+                              u_plus = ue_edge_in(igp_line_out, ie_out, m_out)
                         end if
                         err_jump(m) = err_jump(m) + ABS( (u_minus - u_plus) * jac_line(ie,m) ) * w_hat(igp_line)
                   enddo
@@ -1146,10 +772,11 @@ subroutine adapt_mesh()
             old_dof = dof(m)
             
             new_p = mark_flag(m)
-            new_dof = (new_p + 1) * (new_p + 2) / 2
+
 
             if (new_p < 1) new_p = 1
             if (new_p > p_max) new_p = p_max
+            new_dof = (new_p + 1) * (new_p + 2) / 2
             if (new_p /= old_p) then
                   if (new_p < old_p) then
                         do i = new_dof + 1, old_dof
