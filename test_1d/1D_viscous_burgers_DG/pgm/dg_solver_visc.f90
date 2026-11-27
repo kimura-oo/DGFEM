@@ -1,3 +1,4 @@
+include 'sine_reference.inc'
 include '../../../common/dg_settings.f90'
 include '../../../common/ssprk54.f90'
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
@@ -57,11 +58,13 @@ end module dimdata
 program DG_solver
       use dimdata
       use ssprk54, only: rk54_workspace, step_rk54
+      use viscous_sine_reference, only: sine_initial, sine_reference, prepare_reference, reference_value
       use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
       implicit none
       double precision :: begin_time, end_time
       integer, allocatable :: mark_flag(:)
       type(rk54_workspace) :: rk
+      type(sine_reference) :: reference
 
       call cpu_time(begin_time)
       call datain
@@ -77,7 +80,8 @@ program DG_solver
       call update_solution(u_p, ue, .true.)
       istep = ista-1
       ttime = 0d0
-      call output
+      call prepare_reference(reference, x_L, x_R, nu, ttime)
+      call output(reference)
 
       write(fname_l2, '("../res/Error/L2_error_history_N",i0,".dat")') nelm
       open(50, file=fname_l2, status='replace')
@@ -96,10 +100,10 @@ program DG_solver
             call sensor_calc_hybrid(mark_flag)
             call adapt_mesh(mark_flag)
             call update_solution(u_p, ue, .true.)
-            call calc_l2_norm(ttime, current_l2_error)
-            call calc_linf_norm(ttime, current_linf_error)
+            call prepare_reference(reference, x_L, x_R, nu, ttime)
+            call error_norms(reference, current_l2_error, current_linf_error)
             write(50,'(3(es22.14,1x))') ttime, current_l2_error, current_linf_error
-            call output
+            call output(reference)
       end do
       close(50)
       averaged_dof = dof_accumulated / dble(iend-ista+1)
@@ -151,9 +155,10 @@ subroutine datain
       allocate ( xx(0:nnode) )
       xx(0) = x_L
       do i = 1, nnode
-            xx(i) = xx(i-1) + ddl
+            xx(i) = x_L + dlength*(dble(i)/nnode)
       end do
 
+      xx(nnode) = x_R
       allocate ( nc(2,nelm) )
       do m = 1, nelm
             nc(1,m) = m-1 ! Left
@@ -567,15 +572,20 @@ subroutine update_solution(u_p_in, ue_out, enforce_bc)
       end if
 end subroutine update_solution
 !
-subroutine output
+subroutine output(ref)
       use dimdata
       implicit none
+      type(sine_reference), intent(in) :: ref
+      double precision :: exact_nodes(0:nnode)
       integer :: i, m
       character(len=64) :: fbase, fname_p1, fname_p2, fname_p3, fname_p4, fname_out
       logical :: output_snapshot
       double precision :: u_val, u_exact
       character(len=10) :: str_nelm
 
+      do i = 0, nnode
+            exact_nodes(i) = reference_value(ref, xx(i))
+      end do
       write(str_nelm, '(I0)') nelm
 
       write(fname_out, '("../res/output_N", I0, ".dat")') nelm
@@ -591,7 +601,7 @@ subroutine output
             do i = 1, 2
                   u_val = ue(i,m)
                   if (abs(u_val) < 1.0d-10) u_val = 0.0d0
-                  u_exact = get_exact_solution( xx(nc(i,m)), ttime )
+                  u_exact = exact_nodes(nc(i,m))
                   
                   write(20,'(E16.8, 1X, E16.8, 1X, E16.8, 1X, I4)') &
                   xx(nc(i,m)), u_val, u_exact, p_order(m)
@@ -647,25 +657,25 @@ subroutine output
             do m = 1, nelm
                   if (p_order(m) == 1) then
                         do i = 1, 2
-                              u_exact = get_exact_solution(xx(nc(i,m)), ttime)
+                              u_exact = exact_nodes(nc(i,m))
                               write(31,*) xx(nc(i,m)), ue(i,m), u_exact
                         end do
                         write(31,*)
                   else if (p_order(m) == 2) then
                         do i = 1, 2
-                              u_exact = get_exact_solution(xx(nc(i,m)), ttime)
+                              u_exact = exact_nodes(nc(i,m))
                               write(32,*) xx(nc(i,m)), ue(i,m), u_exact
                          end do
                         write(32,*)
                   else if (p_order(m) == 3) then
                         do i = 1, 2
-                              u_exact = get_exact_solution(xx(nc(i,m)), ttime)
+                              u_exact = exact_nodes(nc(i,m))
                               write(33,*) xx(nc(i,m)), ue(i,m), u_exact
                         end do
                         write(33,*)
                   else if (p_order(m) == 4) then
                         do i = 1, 2
-                              u_exact = get_exact_solution(xx(nc(i,m)), ttime)
+                              u_exact = exact_nodes(nc(i,m))
                               write(34,*) xx(nc(i,m)), ue(i,m), u_exact
                         end do
                         write(34,*)
@@ -754,129 +764,32 @@ subroutine adapt_mesh(mark_flag)
       end do
 end subroutine adapt_mesh
 !
-subroutine calc_l2_norm(current_time, l2_error)
-      use dimdata
-      implicit none
-      double precision, intent(in) :: current_time
-      double precision, intent(out) :: l2_error
-      
-      integer :: m, igp, k
-      double precision :: x_phys, u_num, u_exact
-      double precision :: elem_error_sq, total_error_sq
-
-      total_error_sq = 0.0d0
+subroutine error_norms(ref, l2_error, linf_error)
+      type(sine_reference), intent(in) :: ref
+      double precision, intent(out) :: l2_error, linf_error
+      double precision :: x, difference
+      integer :: m, g
+      l2_error = 0d0
+      linf_error = 0d0
       do m = 1, nelm
-            elem_error_sq = 0.0d0
-            do igp = 1, mgp
-                  x_phys = (xx(nc(1,m)) + xx(nc(2,m))) / 2.0d0 + jac(m) * xi_hat(igp)
-                  u_num = 0.0d0
-                  do k = 1, dof(m)
-                        u_num = u_num + u_p(k,m) * phi(k-1, igp, m)
-                  end do
-                  u_exact = get_exact_solution(x_phys, current_time)
-                  elem_error_sq = elem_error_sq + &
-                                  (u_num - u_exact)**2 * weight(igp) * jac(m)
-            end do
-            total_error_sq = total_error_sq + elem_error_sq
-      end do
-      l2_error = sqrt(total_error_sq)
-end subroutine calc_l2_norm
-!
-subroutine calc_linf_norm(current_time, linf_error)
-      use dimdata
-      implicit none
-      double precision, intent(in) :: current_time
-      double precision, intent(out) :: linf_error
-      
-      integer :: m, igp, k
-      double precision :: x_phys, u_num, u_exact
-      double precision :: point_error
-      
-      linf_error = 0.0d0
-      do m = 1, nelm
-             do igp = 1, mgp
-                  x_phys = (xx(nc(1,m)) + xx(nc(2,m))) / 2.0d0 + jac(m) * xi_hat(igp)
-                  u_num = 0.0d0
-                  do k = 1, dof(m)
-                        u_num = u_num + u_p(k,m) * phi(k-1, igp, m)
-                  end do
-                  u_exact = get_exact_solution(x_phys, current_time)
-                  point_error = abs(u_num - u_exact)
-                  if (point_error > linf_error) then
-                       linf_error = point_error
-                  end if
+            do g = 1, mgp
+                  x = (xx(nc(1,m)) + xx(nc(2,m)))/2d0 + jac(m)*xi_hat(g)
+                  difference = dot_product(u_p(:dof(m),m), phi(0:dof(m)-1,g,m)) - reference_value(ref, x)
+                  l2_error = l2_error + difference**2 * weight(g) * jac(m)
+                  linf_error = max(linf_error, abs(difference))
             end do
       end do
-end subroutine calc_linf_norm
+      l2_error = sqrt(l2_error)
+end subroutine
 !
 function get_initial_condition(x) result(val)
       use dimdata
       implicit none
       double precision, intent(in) :: x
       double precision :: val
-      val = sin(pi * x)                       ! Example initial condition
+      val = sine_initial(x, x_L, x_R)
 end function get_initial_condition
 !
-function get_exact_solution(x, t) result(val)
-      use dimdata
-      implicit none
-      double precision, intent(in) :: x, t
-      double precision :: val
-      
-      integer :: n, k
-      integer, parameter :: max_terms = 50      
-      integer, parameter :: M_start = 500       
-      double precision :: nu_param, z_arg
-      double precision :: num, den, exp_term
-      double precision :: term_n, term_d
-      double precision :: r_ratio
-      double precision :: In_over_I0(max_terms) ! I_n(z) / I_0(z) の値を格納
-      
-      nu_param = nu
-      
-      ! 論文 Eq.(31) に基づく Bessel関数の引数 z = 1 / (2 * pi * nu)
-      z_arg = 1.0d0 / (2.0d0 * pi * nu_param)
-      
-      ! 変形Bessel関数の比 I_n(z)/I_0(z) を逆漸化式で計算
-      ! 直接 I_n を計算するとオーバーフローするため、比率を用いて計算します
-      ! 数学的には論文の式 (Eq.31) の分母・分子を I_0 で割ったものと等価です
-      r_ratio = 0.0d0 
-      
-      do k = M_start, 1, -1
-            r_ratio = 1.0d0 / ( (2.0d0 * dble(k) / z_arg) + r_ratio )
-            if (k <= max_terms) then
-                  In_over_I0(k) = r_ratio
-            end if
-      end do
-      
-      ! 比率の積を求めて In/I0 を計算
-      do n = 2, max_terms
-            In_over_I0(n) = In_over_I0(n) * In_over_I0(n-1)
-      end do
-            
-      num = 0.0d0
-      den = 1.0d0 
-      
-      do n = 1, max_terms
-            ! 時間減衰項: exp( -n^2 * pi^2 * nu * t ) 
-            exp_term = exp( -1.0d0 * dble(n)**2 * pi**2 * nu_param * t )
-            
-            ! 分子: sum( n * (In/I0) * sin(n*pi*x) * exp )
-            term_n = dble(n) * In_over_I0(n) * sin(dble(n) * pi * x) * exp_term
-            num = num + term_n
-            
-            ! 分母: 1 + 2 * sum( (In/I0) * cos(n*pi*x) * exp )
-            ! (論文の D+E項を I0 で割った形に対応)
-            term_d = 2.0d0 * In_over_I0(n) * cos(dble(n) * pi * x) * exp_term
-            den = den + term_d
-            
-            ! 収束判定 (項が十分小さくなったら打ち切り)
-            if (n > 50 .and. abs(term_n) < 1.0d-15 * abs(num)) exit
-      end do
-      
-      ! 全体の係数: 4 * pi * nu 
-      val = 4.0d0 * pi * nu_param * (num / den)
 
-end function get_exact_solution
 !
 end program DG_solver
